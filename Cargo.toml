@@ -1,0 +1,36 @@
+[package]
+name = "mynote"
+version = "2.0.3"
+edition = "2021"
+description = "MyNote — a secure note / password manager (Rust desktop port of the React Native MyNote app)"
+
+[dependencies]
+# Use the glow (OpenGL) renderer instead of the default wgpu backend: the wgpu/Metal
+# path throws an AppKit CADisplayLink exception during event-loop teardown on macOS,
+# crashing the app on window close.
+eframe = { version = "0.35", default-features = false, features = [
+    "accesskit",
+    "default_fonts",
+    "glow",
+    "wayland",
+    "x11",
+] }
+egui = "0.35"
+rusqlite = { version = "0.31", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = "0.4"
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+md-5 = "0.10"
+sha2 = "0.10"
+base64 = "0.22"
+rand = "0.8"
+reqwest = { version = "0.11", features = ["blocking", "json"] }
+uuid = { version = "1", features = ["v4"] }
+rfd = "0.14"
+whoami = "1.5"
+dirs = "5"
+
+[profile.release]
+opt-level = 2

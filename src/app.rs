@@ -38,6 +38,24 @@ enum Modal {
     ExitDetail,
 }
 
+/// A cursor position (or selection) to give the note editor once it is shown.
+struct PendingCursor {
+    /// Character (not byte) offsets.
+    start: usize,
+    end: usize,
+    /// Centre it in the view (search hit) rather than scrolling only if needed (click).
+    center: bool,
+}
+
+/// One occurrence of the search text inside a note.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TextMatch {
+    char_start: usize,
+    char_end: usize,
+    byte_start: usize,
+    byte_end: usize,
+}
+
 struct Toast {
     text: String,
     error: bool,
@@ -70,6 +88,8 @@ pub struct MyNoteApp {
     // --- search ---
     search_text: String,
     search_ran: bool,
+    /// The text the listed results were found with (handed to the note when one is opened).
+    search_last: String,
 
     // --- detail ---
     detail_id: i64,
@@ -80,6 +100,17 @@ pub struct MyNoteApp {
     detail_decryptable: bool,
     detail_edit: bool,
     detail_search: String,
+    /// Index of the current occurrence among the in-note search matches.
+    detail_match: usize,
+    /// Scroll the current occurrence to the middle of the view on the next frame.
+    detail_jump: bool,
+    /// The needle `detail_match` belongs to; a change restarts from the first occurrence.
+    detail_needle: String,
+    /// Cursor / selection to apply to the editor on the next frame.
+    detail_pending_cursor: Option<PendingCursor>,
+    /// Where the read-only note text was last drawn (lets the tests aim clicks at it).
+    #[cfg(test)]
+    detail_view_rect: Option<egui::Rect>,
 
     // --- import ---
     import_path: String,
@@ -112,6 +143,11 @@ impl MyNoteApp {
         let accent_hex = config::load_accent();
         let i18n = I18n::new(i18n::detect_lang());
 
+        Self::with_parts(conn, settings, accent_hex, i18n)
+    }
+
+    /// Build the app state around an already-open database (also used by the tests).
+    fn with_parts(conn: Connection, settings: Settings, accent_hex: String, i18n: I18n) -> Self {
         Self {
             note_group: String::new(),
             encryption_key: String::new(),
@@ -128,6 +164,7 @@ impl MyNoteApp {
             checked: Vec::new(),
             search_text: String::new(),
             search_ran: false,
+            search_last: String::new(),
             detail_id: 0,
             detail_tag: String::new(),
             detail_backto: Screen::Browse,
@@ -136,6 +173,12 @@ impl MyNoteApp {
             detail_decryptable: true,
             detail_edit: false,
             detail_search: String::new(),
+            detail_match: 0,
+            detail_jump: false,
+            detail_needle: String::new(),
+            detail_pending_cursor: None,
+            #[cfg(test)]
+            detail_view_rect: None,
             import_path: String::new(),
             import_name: String::new(),
             import_valid: false,
@@ -250,12 +293,18 @@ impl MyNoteApp {
         }
     }
 
-    fn open_detail(&mut self, id: i64, tag: String, backto: Screen) {
+    /// Open a note. `initial_search` pre-fills the in-note search (used when the note is
+    /// opened from "search in existing notes") so its matches show straight away.
+    fn open_detail(&mut self, id: i64, tag: String, backto: Screen, initial_search: &str) {
         self.detail_id = id;
         self.detail_tag = tag;
         self.detail_backto = backto;
         self.detail_edit = false;
-        self.detail_search.clear();
+        self.detail_search = initial_search.trim().to_string();
+        self.detail_needle = self.detail_search.to_lowercase();
+        self.detail_match = 0;
+        self.detail_jump = !self.detail_search.is_empty();
+        self.detail_pending_cursor = None;
         self.detail_decryptable = true;
 
         match db::retrieve_detail(&self.conn, id) {
@@ -298,6 +347,60 @@ impl MyNoteApp {
                 }
             }
             _ => self.toast(self.t("note_update_failed"), true),
+        }
+    }
+
+    /// Run "search in existing notes" with the text currently in the search box.
+    fn run_search_all(&mut self) {
+        let query = self.search_text.trim().to_string();
+        if query.is_empty() {
+            return;
+        }
+        match db::search_all(
+            &self.conn,
+            &self.note_group,
+            &self.delete_key(),
+            &query,
+            &self.encryption_key,
+        ) {
+            Ok(list) => self.note_list = list,
+            Err(e) => {
+                self.note_list.clear();
+                self.toast(format!("{e}"), true);
+            }
+        }
+        self.checked.clear();
+        self.search_ran = true;
+        self.search_last = query;
+    }
+
+    /// Move to the next occurrence of the in-note search, wrapping to the first after the last.
+    fn next_detail_match(&mut self, matches: &[TextMatch]) {
+        if matches.is_empty() {
+            return;
+        }
+        let current = self.detail_match.min(matches.len() - 1);
+        if self.detail_edit && self.detail_jump {
+            // A new search typed while editing has not been shown yet: start at its first hit.
+            self.detail_jump = false;
+            self.detail_match = current;
+        } else {
+            self.detail_match = (current + 1) % matches.len();
+        }
+        self.goto_detail_match(matches);
+    }
+
+    /// Bring the current occurrence into view (and select it when editing).
+    fn goto_detail_match(&mut self, matches: &[TextMatch]) {
+        let Some(m) = matches.get(self.detail_match) else { return };
+        if self.detail_edit {
+            self.detail_pending_cursor = Some(PendingCursor {
+                start: m.char_start,
+                end: m.char_end,
+                center: true,
+            });
+        } else {
+            self.detail_jump = true;
         }
     }
 
@@ -755,6 +858,7 @@ impl MyNoteApp {
                                     self.checked.clear();
                                     self.search_text.clear();
                                     self.search_ran = false;
+                                    self.search_last.clear();
                                     self.goto(Screen::Search);
                                 }
                                 3 => {
@@ -870,6 +974,15 @@ impl MyNoteApp {
     fn render_note_list_screen(&mut self, ui: &mut egui::Ui, from: Screen) {
         // shared list body used by Browse
         egui::CentralPanel::default().show(ui, |ui| {
+            if from == Screen::Search && self.search_ran && self.note_list.is_empty() {
+                ui.add_space(16.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new(self.t("search_not_found"))
+                            .color(config::hex_color(config::MINOR_TEXT)),
+                    );
+                });
+            }
             egui::ScrollArea::vertical().show(ui, |ui| {
                 let items: Vec<NoteItem> = self.note_list.clone();
                 for item in items {
@@ -884,7 +997,13 @@ impl MyNoteApp {
                                 .min_size(egui::vec2(ui.available_width() - 10.0, 0.0)),
                         );
                         if btn.clicked() {
-                            self.open_detail(item.id, item.note_tag.clone(), from);
+                            // From the search screen, carry the searched text into the note.
+                            let initial_search = if from == Screen::Search {
+                                self.search_last.clone()
+                            } else {
+                                String::new()
+                            };
+                            self.open_detail(item.id, item.note_tag.clone(), from, &initial_search);
                         }
                     });
                     ui.separator();
@@ -938,19 +1057,16 @@ impl MyNoteApp {
             });
             let search_hint = self.t("search_text");
             ui.horizontal(|ui| {
-                ui.add(
+                let edit = ui.add(
                     egui::TextEdit::singleline(&mut self.search_text)
                         .hint_text(search_hint)
                         .desired_width(ui.available_width() - 44.0),
                 );
+                let submitted =
+                    edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let can = !self.search_text.trim().is_empty();
-                if ui.add_enabled(can, egui::Button::new("🔍")).clicked() {
-                    match db::search_all(&self.conn, &self.note_group, &self.search_text, &self.encryption_key) {
-                        Ok(list) => self.note_list = list,
-                        Err(e) => self.toast(format!("{e}"), true),
-                    }
-                    self.checked.clear();
-                    self.search_ran = true;
+                if ui.add_enabled(can, egui::Button::new("🔍")).clicked() || (submitted && can) {
+                    self.run_search_all();
                 }
             });
             ui.add_space(4.0);
@@ -992,6 +1108,18 @@ impl MyNoteApp {
             self.detail_tag.clone()
         };
 
+        // In-note search: recomputed every frame so it follows edits to the note and the query.
+        let needle = self.detail_search.trim().to_lowercase();
+        if needle != self.detail_needle {
+            self.detail_needle = needle.clone();
+            self.detail_match = 0;
+            self.detail_jump = !needle.is_empty();
+        }
+        let matches = find_matches(&self.detail_content, &needle);
+        if !matches.is_empty() {
+            self.detail_match = self.detail_match.min(matches.len() - 1);
+        }
+
         let search_hint = self.t("search_text");
         egui::Panel::top("detail_header").show(ui, |ui| {
             ui.add_space(4.0);
@@ -1014,13 +1142,47 @@ impl MyNoteApp {
                             self.detail_edit = !self.detail_edit;
                         }
                     }
-                    ui.add(
+                    let search_box = ui.add(
                         egui::TextEdit::singleline(&mut self.detail_search)
                             .hint_text(search_hint)
                             .desired_width(140.0),
                     );
+                    // Enter in the search box jumps to the next occurrence.
+                    if search_box.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        self.next_detail_match(&matches);
+                    }
                 });
             });
+            // Search status: "current / total" plus a Next button, or "no results".
+            // (Kept inside a horizontal row: a bare right-to-left layout here would claim
+            // all the remaining height and push the note off the screen.)
+            if !needle.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let minor = config::hex_color(config::MINOR_TEXT);
+                        if matches.is_empty() {
+                            ui.label(RichText::new(self.t("search_not_found")).color(minor));
+                        } else {
+                            let next = egui::Button::new(
+                                RichText::new(format!("{} ⬇", self.t("search_next")))
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(accent);
+                            if ui.add(next).clicked() {
+                                self.next_detail_match(&matches);
+                            }
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} / {}",
+                                    self.detail_match + 1,
+                                    matches.len()
+                                ))
+                                .color(minor),
+                            );
+                        }
+                    });
+                });
+            }
             ui.add_space(4.0);
         });
 
@@ -1051,28 +1213,103 @@ impl MyNoteApp {
             egui::Frame::NONE
                 .inner_margin(egui::Margin::symmetric(14, 8))
                 .show(ui, |ui| {
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        if self.detail_edit {
-                            ui.add(
-                                egui::TextEdit::multiline(&mut self.detail_content)
-                                    .desired_width(f32::INFINITY)
-                                    .desired_rows(24),
-                            );
-                        } else {
-                            let needle = self.detail_search.trim().to_lowercase();
-                            if needle.is_empty() {
-                                ui.add(
-                                    egui::Label::new(RichText::new(&self.detail_content).color(config::hex_color(config::MAJOR_TEXT)))
-                                        .wrap(),
-                                );
+                    let viewport_height = ui.available_height();
+                    // The same scroll area serves both modes, so switching keeps the position.
+                    egui::ScrollArea::vertical()
+                        .id_salt("detail_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if self.detail_edit {
+                                self.render_detail_editor(ui);
                             } else {
-                                let job = highlight_job(&self.detail_content, &needle, self.accent());
-                                ui.add(egui::Label::new(job).wrap());
+                                self.render_detail_view(ui, &matches, viewport_height);
                             }
-                        }
-                    });
+                        });
                 });
         });
+    }
+
+    /// Edit mode: the note in a text editor. Applies any pending cursor / selection
+    /// (from a click in view mode or a search hit) and scrolls it into view.
+    fn render_detail_editor(&mut self, ui: &mut egui::Ui) {
+        use egui::text::{CCursor, CCursorRange};
+
+        let id = egui::Id::new("detail_editor");
+        let pending = self.detail_pending_cursor.take();
+        if let Some(p) = &pending {
+            let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+            state.cursor.set_char_range(Some(CCursorRange::two(
+                CCursor::new(p.start),
+                CCursor::new(p.end),
+            )));
+            state.store(ui.ctx(), id);
+            ui.memory_mut(|m| m.request_focus(id));
+        }
+
+        let output = egui::TextEdit::multiline(&mut self.detail_content)
+            .id(id)
+            .desired_width(f32::INFINITY)
+            .desired_rows(24)
+            .show(ui);
+
+        if let Some(p) = pending {
+            let cursor = output
+                .galley
+                .pos_from_cursor(CCursor::new(p.start))
+                .translate(output.galley_pos.to_vec2());
+            let align = if p.center { Some(egui::Align::Center) } else { None };
+            ui.scroll_to_rect(cursor.expand2(egui::vec2(0.0, 4.0)), align);
+        }
+    }
+
+    /// View mode: the note as read-only text with search hits highlighted. Clicking the
+    /// text switches to edit mode with the cursor exactly at the clicked character.
+    fn render_detail_view(&mut self, ui: &mut egui::Ui, matches: &[TextMatch], viewport_height: f32) {
+        use egui::text::CCursor;
+
+        let mut job = highlight_job(&self.detail_content, matches, self.detail_match, self.accent());
+        job.wrap.max_width = ui.available_width();
+        let galley = ui.painter().layout_job(job);
+
+        // Fill at least the visible area so a click below a short note still counts.
+        let size = egui::vec2(
+            ui.available_width(),
+            galley.size().y.max(viewport_height - 4.0),
+        );
+        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+        #[cfg(test)]
+        {
+            self.detail_view_rect = Some(rect);
+        }
+        ui.painter()
+            .galley(rect.min, galley.clone(), config::hex_color(config::MAJOR_TEXT));
+
+        if self.detail_jump {
+            self.detail_jump = false;
+            if let Some(m) = matches.get(self.detail_match) {
+                let hit = galley
+                    .pos_from_cursor(CCursor::new(m.char_start))
+                    .translate(rect.min.to_vec2());
+                ui.scroll_to_rect(hit, Some(egui::Align::Center));
+            }
+        }
+
+        let response = if self.detail_decryptable {
+            response.on_hover_cursor(egui::CursorIcon::Text)
+        } else {
+            response
+        };
+        if response.clicked() && self.detail_decryptable {
+            if let Some(pos) = response.interact_pointer_pos() {
+                let at = galley.cursor_from_pos(pos - rect.min).index.0;
+                self.detail_edit = true;
+                self.detail_pending_cursor = Some(PendingCursor {
+                    start: at,
+                    end: at,
+                    center: false,
+                });
+            }
+        }
     }
 
     fn render_import(&mut self, ui: &mut egui::Ui) {
@@ -1210,37 +1447,282 @@ impl MyNoteApp {
     }
 }
 
-/// Build a highlighted `LayoutJob` for `text`, emphasizing `needle` (already lowercased).
-fn highlight_job(text: &str, needle: &str, accent: Color32) -> egui::text::LayoutJob {
+/// Find every non-overlapping, case-insensitive occurrence of `needle` (already lowercased)
+/// in `text`. Offsets are reported both in characters (for cursors) and bytes (for slicing).
+fn find_matches(text: &str, needle: &str) -> Vec<TextMatch> {
+    // Compare character by character so the offsets always refer to the original text,
+    // even for characters whose lowercase form has a different byte length.
+    fn fold(c: char) -> char {
+        c.to_lowercase().next().unwrap_or(c)
+    }
+    let needle: Vec<char> = needle.chars().map(fold).collect();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let hay: Vec<(usize, char)> = text.char_indices().map(|(b, c)| (b, fold(c))).collect();
+    let byte_at = |char_idx: usize| hay.get(char_idx).map_or(text.len(), |&(b, _)| b);
+
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + needle.len() <= hay.len() {
+        if hay[i..i + needle.len()].iter().map(|&(_, c)| c).eq(needle.iter().copied()) {
+            let end = i + needle.len();
+            out.push(TextMatch {
+                char_start: i,
+                char_end: end,
+                byte_start: byte_at(i),
+                byte_end: byte_at(end),
+            });
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Build the `LayoutJob` for a note with its search `matches` highlighted. The `current`
+/// occurrence gets the solid accent colour; the others a fainter tint of it.
+fn highlight_job(
+    text: &str,
+    matches: &[TextMatch],
+    current: usize,
+    accent: Color32,
+) -> egui::text::LayoutJob {
     use egui::text::{LayoutJob, TextFormat};
     let major = config::hex_color(config::MAJOR_TEXT);
+    let font_id = egui::FontId::proportional(18.0);
+    let plain = TextFormat { font_id: font_id.clone(), color: major, ..Default::default() };
+
     let mut job = LayoutJob::default();
-    if needle.is_empty() {
-        job.append(text, 0.0, TextFormat { color: major, ..Default::default() });
-        return job;
-    }
-    let lower = text.to_lowercase();
     let mut start = 0usize;
-    // Iterate over byte matches in the lowercased copy; slice the original by the same indices.
-    while let Some(rel) = lower[start..].find(needle) {
-        let mstart = start + rel;
-        let mend = mstart + needle.len();
-        if mstart > start {
-            job.append(&text[start..mstart], 0.0, TextFormat { color: major, ..Default::default() });
+    for (i, m) in matches.iter().enumerate() {
+        if m.byte_start > start {
+            job.append(&text[start..m.byte_start], 0.0, plain.clone());
         }
-        job.append(
-            &text[mstart..mend],
-            0.0,
+        let format = if i == current {
             TextFormat {
+                font_id: font_id.clone(),
                 color: Color32::WHITE,
                 background: accent,
                 ..Default::default()
-            },
-        );
-        start = mend;
+            }
+        } else {
+            TextFormat {
+                font_id: font_id.clone(),
+                color: major,
+                background: accent.linear_multiply(0.35),
+                ..Default::default()
+            }
+        };
+        job.append(&text[m.byte_start..m.byte_end], 0.0, format);
+        start = m.byte_end;
     }
     if start < text.len() {
-        job.append(&text[start..], 0.0, TextFormat { color: major, ..Default::default() });
+        job.append(&text[start..], 0.0, plain);
     }
     job
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spans(text: &str, needle: &str) -> Vec<(usize, usize)> {
+        find_matches(text, needle).iter().map(|m| (m.char_start, m.char_end)).collect()
+    }
+
+    const NOTE: &str = "first line\nsecond line has apple\nthird APPLE line";
+
+    /// An app over an in-memory database holding one note, logged in and showing that note.
+    fn app_showing_note(initial_search: &str) -> MyNoteApp {
+        let conn = Connection::open_in_memory().unwrap();
+        db::create_table(&conn).unwrap();
+        let mut app = MyNoteApp::with_parts(
+            conn,
+            Settings::default(),
+            "#6FCF97".to_string(),
+            I18n::new(Lang::En),
+        );
+        app.note_group = "g".into();
+        app.encryption_key = "k".into();
+        let dk = app.delete_key();
+        db::insert_note(&app.conn, "g", "fruit", &crypto::encrypt(NOTE, "k"), &dk).unwrap();
+        db::insert_note(&app.conn, "g", "other", &crypto::encrypt("nothing here", "k"), &dk).unwrap();
+        // A note in the same group saved under a different key must never show up.
+        db::insert_note(
+            &app.conn,
+            "g",
+            "foreign",
+            &crypto::encrypt("apple under another key", "zzz"),
+            &crypto::sha256_hex("zzz"),
+        )
+        .unwrap();
+
+        app.search_text = " apple ".into();
+        app.run_search_all();
+        assert_eq!(app.note_list.len(), 1);
+        assert_eq!(app.note_list[0].note_tag, "fruit");
+        assert_eq!(app.search_last, "apple");
+
+        let id = app.note_list[0].id;
+        app.open_detail(id, "fruit".into(), Screen::Search, initial_search);
+        assert_eq!(app.screen, Screen::Detail);
+        app
+    }
+
+    fn frame(ctx: &egui::Context, app: &mut MyNoteApp, events: Vec<egui::Event>) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(460.0, 780.0))),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input, |ui| app.render_detail(ui));
+    }
+
+    /// Click at `offset` from the top-left of the note text; returns the editor cursor index.
+    fn click_and_get_cursor(offset: egui::Vec2) -> usize {
+        let ctx = egui::Context::default();
+        let mut app = app_showing_note("");
+        frame(&ctx, &mut app, vec![]);
+        let pos = app.detail_view_rect.expect("note text was drawn").min + offset;
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(&ctx, &mut app, vec![egui::Event::PointerMoved(pos), button(true)]);
+        assert!(!app.detail_edit);
+        frame(&ctx, &mut app, vec![button(false)]);
+        assert!(app.detail_edit, "a click on the note switches to edit mode");
+        frame(&ctx, &mut app, vec![]);
+
+        let id = egui::Id::new("detail_editor");
+        assert!(ctx.memory(|m| m.has_focus(id)), "the editor is focused, ready for input");
+        let state = egui::TextEdit::load_state(&ctx, id).expect("editor state");
+        let range = state.cursor.char_range().expect("cursor set");
+        assert_eq!(range.primary.index, range.secondary.index);
+        range.primary.index.0
+    }
+
+    #[test]
+    fn click_in_view_mode_places_cursor_at_clicked_character() {
+        // Top-left corner: start of the note.
+        assert_eq!(click_and_get_cursor(egui::vec2(0.5, 3.0)), 0);
+        // Far right of the first row: end of "first line".
+        assert_eq!(click_and_get_cursor(egui::vec2(400.0, 3.0)), "first line".len());
+        // Blank space well below the text: end of the note.
+        assert_eq!(click_and_get_cursor(egui::vec2(50.0, 500.0)), NOTE.chars().count());
+    }
+
+    #[test]
+    fn click_lands_between_the_right_characters() {
+        // Aim at the gap just before "line" on the first row, using the real glyph layout.
+        let ctx = egui::Context::default();
+        let mut app = app_showing_note("");
+        frame(&ctx, &mut app, vec![]);
+        let job = highlight_job(NOTE, &[], 0, app.accent());
+        let galley = ctx.fonts_mut(|f| f.layout_job(job));
+        let x = galley.pos_from_cursor(egui::text::CCursor::new(6usize)).min.x;
+        assert_eq!(click_and_get_cursor(egui::vec2(x + 0.5, 3.0)), 6);
+    }
+
+    #[test]
+    fn note_opened_from_search_shows_the_search_and_next_wraps() {
+        let ctx = egui::Context::default();
+        let mut app = app_showing_note("apple");
+        assert_eq!(app.detail_search, "apple");
+        assert!(app.detail_jump);
+        frame(&ctx, &mut app, vec![]);
+        assert!(!app.detail_jump, "the first hit was scrolled to");
+        // Panels settle their size over a couple of frames.
+        frame(&ctx, &mut app, vec![]);
+        frame(&ctx, &mut app, vec![]);
+        // The search status row must stay one line tall and leave the screen to the note.
+        let note_area = app.detail_view_rect.expect("note text was drawn");
+        assert!(note_area.min.y < 160.0, "note starts at y={}", note_area.min.y);
+        assert!(note_area.height() > 500.0, "note area is {} tall", note_area.height());
+
+        let matches = find_matches(&app.detail_content, "apple");
+        assert_eq!(matches.len(), 2);
+        assert_eq!(app.detail_match, 0);
+        app.next_detail_match(&matches);
+        assert_eq!(app.detail_match, 1);
+        assert!(app.detail_jump);
+        app.next_detail_match(&matches);
+        assert_eq!(app.detail_match, 0, "after the last hit, Next starts over");
+    }
+
+    #[test]
+    fn search_row_stays_one_line_tall() {
+        // Type a search into a note that is already on screen (the row appears mid-session),
+        // in view mode and in edit mode, with and without hits.
+        for (edit, query) in [(false, "apple"), (false, "zzz"), (true, "apple"), (true, "zzz")] {
+            let ctx = egui::Context::default();
+            // Use the app's real spacing: the row once grew a little every frame with it.
+            MyNoteApp::setup_style(&ctx);
+            let mut app = app_showing_note("");
+            for _ in 0..3 {
+                frame(&ctx, &mut app, vec![]);
+            }
+            let before = app.detail_view_rect.expect("note text was drawn").min.y;
+            app.detail_search = query.into();
+            for _ in 0..30 {
+                frame(&ctx, &mut app, vec![]);
+            }
+            let after = app.detail_view_rect.expect("note text was drawn").min.y;
+            assert!(
+                after - before < 50.0,
+                "search row for {query:?} grew the header by {} px",
+                after - before
+            );
+
+            // The same must hold while editing: measure where the editor ends up.
+            app.detail_edit = edit;
+            if edit {
+                for _ in 0..4 {
+                    frame(&ctx, &mut app, vec![]);
+                }
+                let top = ctx
+                    .read_response(egui::Id::new("detail_editor"))
+                    .expect("editor was drawn")
+                    .rect
+                    .min
+                    .y;
+                assert!(top < 200.0, "editor for {query:?} starts at y={top}");
+            }
+        }
+    }
+
+    #[test]
+    fn finds_all_occurrences_case_insensitively() {
+        assert_eq!(spans("Apple pie, APPLE tart, apple", "apple"), vec![(0, 5), (11, 16), (23, 28)]);
+    }
+
+    #[test]
+    fn no_match_and_empty_needle() {
+        assert!(spans("nothing here", "xyz").is_empty());
+        assert!(spans("nothing here", "").is_empty());
+        assert!(spans("", "a").is_empty());
+    }
+
+    #[test]
+    fn matches_do_not_overlap() {
+        assert_eq!(spans("aaaa", "aa"), vec![(0, 2), (2, 4)]);
+    }
+
+    #[test]
+    fn offsets_are_correct_after_multibyte_text() {
+        let text = "密码 İstanbul key=密码";
+        let found = find_matches(text, "密码");
+        assert_eq!(found.len(), 2);
+        for m in &found {
+            assert_eq!(&text[m.byte_start..m.byte_end], "密码");
+        }
+        assert_eq!((found[1].char_start, found[1].char_end), (16, 18));
+        // A needle after a character whose lowercase form is longer in bytes.
+        let key = find_matches(text, "key");
+        assert_eq!(&text[key[0].byte_start..key[0].byte_end], "key");
+    }
 }

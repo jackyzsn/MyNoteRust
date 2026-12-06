@@ -1,6 +1,6 @@
 [package]
 name = "mynote"
-version = "2.0.3"
+version = "2.0.4"
 edition = "2021"
 description = "MyNote — a secure note / password manager (Rust desktop port of the React Native MyNote app)"
 

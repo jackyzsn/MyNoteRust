@@ -145,17 +145,21 @@ pub fn update_note(conn: &Connection, id: i64, encrypted_text: &str) -> rusqlite
 }
 
 /// Full-text search across a group: decrypt each note and substring-match (case-insensitive).
+///
+/// Like [`retrieve_all`], only notes saved with the current key (`delete_key`) are considered,
+/// so the results are always notes that "Browse all notes" would list too.
 pub fn search_all(
     conn: &Connection,
     note_group: &str,
+    delete_key: &str,
     search_text: &str,
     key: &str,
 ) -> rusqlite::Result<Vec<NoteItem>> {
     let mut stmt = conn.prepare(
-        "SELECT id, note_tag, updt, note_text FROM tbl_notes WHERE note_group = ?1 ORDER BY id DESC",
+        "SELECT id, note_tag, updt, note_text FROM tbl_notes WHERE note_group = ?1 AND delete_key = ?2 ORDER BY id DESC",
     )?;
-    let needle = search_text.to_lowercase();
-    let rows = stmt.query_map(params![note_group], |r| {
+    let needle = search_text.trim().to_lowercase();
+    let rows = stmt.query_map(params![note_group, delete_key], |r| {
         Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, String>(1)?,

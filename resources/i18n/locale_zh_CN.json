@@ -27,6 +27,8 @@
   "note_update_failed": "更新备忘录失败",
   "note_not_decrypted": "无法解密，请提供正确密钥",
   "search_text": "查找",
+  "search_not_found": "无结果",
+  "search_next": "下一个",
   "end_of_search": "查找到达底部或无结果",
   "note_area": "在此输入备忘录",
   "search_in_notes": "查找备忘录",

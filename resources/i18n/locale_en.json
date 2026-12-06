@@ -27,6 +27,8 @@
   "note_update_failed": "Failed to upate the note",
   "note_not_decrypted": "Not able to decrypt, use the right encryption key",
   "search_text": "Search",
+  "search_not_found": "No results",
+  "search_next": "Next",
   "end_of_search": "End of search",
   "note_area": "Enter your notes here",
   "search_in_notes": "Search Notes",

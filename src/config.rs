@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::app_dir;
 
-pub const VERSION: &str = "2.0.3";
+pub const VERSION: &str = "2.0.4";
 /// Relock to Home after this many seconds in the background.
 pub const SESSION_TIMEOUT_SECS: u64 = 900;
 

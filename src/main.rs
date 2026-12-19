@@ -7,6 +7,7 @@ mod crypto;
 mod db;
 mod i18n;
 mod models;
+mod password;
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {

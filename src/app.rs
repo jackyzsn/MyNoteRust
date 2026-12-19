@@ -108,6 +108,9 @@ pub struct MyNoteApp {
     detail_needle: String,
     /// Cursor / selection to apply to the editor on the next frame.
     detail_pending_cursor: Option<PendingCursor>,
+    /// Cursor / selection (character offsets) last seen in the focused editor; `None`
+    /// until the editor has been focused in this edit session.
+    detail_cursor: Option<(usize, usize)>,
     /// Where the read-only note text was last drawn (lets the tests aim clicks at it).
     #[cfg(test)]
     detail_view_rect: Option<egui::Rect>,
@@ -177,6 +180,7 @@ impl MyNoteApp {
             detail_jump: false,
             detail_needle: String::new(),
             detail_pending_cursor: None,
+            detail_cursor: None,
             #[cfg(test)]
             detail_view_rect: None,
             import_path: String::new(),
@@ -305,6 +309,7 @@ impl MyNoteApp {
         self.detail_match = 0;
         self.detail_jump = !self.detail_search.is_empty();
         self.detail_pending_cursor = None;
+        self.detail_cursor = None;
         self.detail_decryptable = true;
 
         match db::retrieve_detail(&self.conn, id) {
@@ -402,6 +407,34 @@ impl MyNoteApp {
         } else {
             self.detail_jump = true;
         }
+    }
+
+    /// Edit mode: put a new random password at the cursor (replacing any selected text)
+    /// and copy it to the clipboard.
+    fn insert_password(&mut self, ctx: &egui::Context) {
+        let password = crate::password::generate();
+        let char_count = self.detail_content.chars().count();
+        // No cursor yet (editor never focused): add at the end of the note.
+        let (a, b) = self.detail_cursor.unwrap_or((char_count, char_count));
+        let (start, end) = (a.min(b).min(char_count), a.max(b).min(char_count));
+        let byte_at = |chars: usize| {
+            self.detail_content
+                .char_indices()
+                .nth(chars)
+                .map_or(self.detail_content.len(), |(i, _)| i)
+        };
+        let (byte_start, byte_end) = (byte_at(start), byte_at(end));
+        self.detail_content.replace_range(byte_start..byte_end, &password);
+
+        let after = start + password.chars().count();
+        self.detail_cursor = Some((after, after));
+        self.detail_pending_cursor = Some(PendingCursor {
+            start: after,
+            end: after,
+            center: false,
+        });
+        ctx.copy_text(password);
+        self.toast(self.t("password_generated"), false);
     }
 
     fn leave_detail_to(&mut self, back: Screen) {
@@ -1142,6 +1175,11 @@ impl MyNoteApp {
                             self.detail_edit = !self.detail_edit;
                         }
                     }
+                    if self.detail_edit
+                        && ui.button("🔑").on_hover_text(self.t("generate_password")).clicked()
+                    {
+                        self.insert_password(ui.ctx());
+                    }
                     let search_box = ui.add(
                         egui::TextEdit::singleline(&mut self.detail_search)
                             .hint_text(search_hint)
@@ -1222,6 +1260,7 @@ impl MyNoteApp {
                             if self.detail_edit {
                                 self.render_detail_editor(ui);
                             } else {
+                                self.detail_cursor = None;
                                 self.render_detail_view(ui, &matches, viewport_height);
                             }
                         });
@@ -1251,6 +1290,12 @@ impl MyNoteApp {
             .desired_width(f32::INFINITY)
             .desired_rows(24)
             .show(ui);
+
+        // Only reported while the editor has focus, so the position survives a click
+        // on the generate-password button.
+        if let Some(range) = output.cursor_range {
+            self.detail_cursor = Some((range.primary.index.0, range.secondary.index.0));
+        }
 
         if let Some(p) = pending {
             let cursor = output
@@ -1604,6 +1649,72 @@ mod tests {
         let range = state.cursor.char_range().expect("cursor set");
         assert_eq!(range.primary.index, range.secondary.index);
         range.primary.index.0
+    }
+
+    fn editor_cursor(ctx: &egui::Context) -> (usize, usize) {
+        let state = egui::TextEdit::load_state(ctx, egui::Id::new("detail_editor")).expect("editor state");
+        let range = state.cursor.char_range().expect("cursor set");
+        (range.primary.index.0, range.secondary.index.0)
+    }
+
+    #[test]
+    fn generated_password_goes_to_the_cursor_and_the_clipboard() {
+        let ctx = egui::Context::default();
+        let mut app = app_showing_note("");
+        app.detail_edit = true;
+        // Cursor between "first" and " line".
+        app.detail_pending_cursor = Some(PendingCursor { start: 5, end: 5, center: false });
+        frame(&ctx, &mut app, vec![]);
+        frame(&ctx, &mut app, vec![]);
+        assert_eq!(app.detail_cursor, Some((5, 5)));
+
+        let input = egui::RawInput::default();
+        let output = ctx.run_ui(input, |ui| app.insert_password(ui.ctx()));
+        let copied: Vec<&String> = output
+            .platform_output
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                egui::OutputCommand::CopyText(text) => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(copied.len(), 1, "the password is copied to the clipboard");
+        let password = copied[0].clone();
+        assert_eq!(password.chars().count(), 12);
+        assert_eq!(app.detail_content, NOTE.replacen("first", &format!("first{password}"), 1));
+
+        frame(&ctx, &mut app, vec![]);
+        assert_eq!(editor_cursor(&ctx), (17, 17), "the cursor sits right after the password");
+        assert!(ctx.memory(|m| m.has_focus(egui::Id::new("detail_editor"))));
+    }
+
+    #[test]
+    fn generated_password_replaces_the_selection_after_multibyte_text() {
+        let ctx = egui::Context::default();
+        let mut app = app_showing_note("");
+        app.detail_content = "世界 old end".into();
+        app.detail_edit = true;
+        app.detail_pending_cursor = Some(PendingCursor { start: 6, end: 3, center: false });
+        frame(&ctx, &mut app, vec![]);
+        frame(&ctx, &mut app, vec![]);
+        app.insert_password(&ctx);
+        assert!(app.detail_content.starts_with("世界 "));
+        assert!(app.detail_content.ends_with(" end"));
+        assert_eq!(app.detail_content.chars().count(), 3 + 12 + 4);
+        assert_eq!(app.detail_cursor, Some((15, 15)));
+    }
+
+    #[test]
+    fn generated_password_is_appended_when_the_editor_was_never_focused() {
+        let ctx = egui::Context::default();
+        let mut app = app_showing_note("");
+        app.detail_edit = true;
+        frame(&ctx, &mut app, vec![]);
+        assert_eq!(app.detail_cursor, None);
+        app.insert_password(&ctx);
+        assert!(app.detail_content.starts_with(NOTE));
+        assert_eq!(app.detail_content.chars().count(), NOTE.chars().count() + 12);
     }
 
     #[test]

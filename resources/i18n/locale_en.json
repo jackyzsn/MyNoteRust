@@ -57,5 +57,7 @@
   "retrieve_failed": "Failed to retrieve backup list",
   "restore_failed": "Failed to restore",
   "restore_success": "Successfully restore from cloud",
+  "generate_password": "Generate password",
+  "password_generated": "Password inserted and copied to clipboard",
   "message": "Meaage"
 }

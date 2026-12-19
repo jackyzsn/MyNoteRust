@@ -57,5 +57,7 @@
   "retrieve_failed": "获取备份列表失败",
   "restore_failed": "恢复失败",
   "restore_success": "成功从云端备份恢复",
+  "generate_password": "生成密码",
+  "password_generated": "密码已插入并复制到剪贴板",
   "message": "返回信息"
 }
